@@ -466,11 +466,20 @@ $('memoryFile').onchange=async e=>{
 let chatRevision=0;
 let chatBusy=false;
 // Core command execution: explicit, user-initiated and reversible. Never invoke AI for a write.
+function normalizePersonalRequest(text){
+ const request=text.replace(/^(?:per (?:favore|piacere)[,\s]+|perfavore\s+)/i,'');
+ return request.replace(/^(?:puoi|potresti|riesci a|occupati di|ti chiedo di)\s+(creare|crearmi|fare|farmi|preparare|prepararmi|aggiungere|segnare|ricordare|ricordarti|memorizzare)\s+/i,(_,verb)=>{
+  if(/^(?:cre|fa|prep)/i.test(verb))return 'crea ';
+  if(/^aggiung/i.test(verb))return 'aggiungi ';
+  if(/^segn/i.test(verb))return 'segna ';
+  return 'memorizza ';
+ }).replace(/^(?:vorrei|mi serve|mi servirebbe|ho bisogno di)\s+(?=un(?:a)?\s+(?:sito|progetto|attivit[àa]|landing page)(?=\s|$))/iu,'crea ');
+}
 function parseJarvisCoreCommand(message){
- const input=String(message||'')
+ const input=normalizePersonalRequest(String(message||'')
   .replace(/^(?:e\s+)?(?:(?:ciao|salve|buongiorno|buonasera|ehi|hey)\s+)?jarvis[\s,:;.!?-]*/i,'')
   .replace(/^(?:ciao|salve|buongiorno|buonasera)[\s,:;.!?-]+(?:ehi|hey)?\s*jarvis[\s,:;.!?-]*/i,'')
-  .trim();
+  .trim());
  // Spoken confirmation is valid only for the exact project/task prepared in this session.
  // An unrelated utterance cancels it: later generic affirmations cannot trigger a write.
  if(pendingVoiceAction){
@@ -511,7 +520,7 @@ function parseJarvisCoreCommand(message){
 
  const website=input.match(/^(?:(?:puoi|potresti)\s+)?(?:crea|creami|costruisci|costruiscimi|realizza|fammi|sviluppa|preparami)\s+(?:(?:un|il)\s+)?(?:sito\s*(?:web)?|landing\s*page)\s*(?:per\s+|[:\-]\s*|di\s+)(.+)$/i)
   ||input.match(/^vorrei\s+che\s+mi\s+(?:creassi|facessi)\s+(?:(?:un|il)\s+)?(?:sito\s*(?:web)?|landing\s*page)\s+per\s+(.+)$/i);
- if(website)return {kind:'website',title:website[1].trim()};
+ if(website)return {kind:'website',title:website[1].trim().replace(/[.!?]+$/,'').trim()};
 
  // Android speech recognition may fragment "mi crei un sito" as "micr è un sito un sito".
  // This fallback is intentionally constrained: an imperative-like start, a website noun,
@@ -551,6 +560,13 @@ function parseJarvisCoreCommand(message){
  }
  if(/\b(?:crea(?:mi)?|mi\s+crei|fare|fammi|vorrei\s+creare)\b.{0,80}\bprogetto\b/i.test(input))
   return {kind:'project-clarify'};
+ if(/^(?:cosa|che cosa|cos['’]è che) (?:ho|mi resta) da fare[?!. ]*$/i.test(input) ||
+    /^(?:quali sono|mostrami|elenca) (?:le )?(?:mie )?attivit[àa] (?:aperte|in sospeso)[?!. ]*$/i.test(input))
+  return {kind:'open-tasks'};
+ const note=input.match(/^(?:ricordati(?=\s+che\b)|tieni (?:a mente|presente)|memorizza|salva (?:nella|in) memoria)\s+(?:che\s+)?(.+)$/i);
+ if(note)return {kind:'memory-save',content:note[1].trim()};
+ const todo=input.match(/^(?:metti|segna|aggiungi|inserisci)(?:mi)?\s+(?:in lista|(?:nella|alla) (?:mia )?lista(?: delle cose da fare)?|tra le (?:mie )?(?:cose da fare|attivit[àa]))\s*[:,–-]?\s+(.+)$/i);
+ if(todo)return {kind:'task',title:todo[1].trim()};
  const task=input.match(/^(?:aggiungi|crea|creami)\s+(?:(?:una|un)\s+)?(?:nuova\s+)?(?:attivit[àa]|task)\s*[:\-]?\s+(.+)$/i);
  if(task)return {kind:'task',title:task[1].trim()};
  const planning=input.match(/^(?:pianifica|prepara (?:un )?piano per|organizza)\s*[:\-]?\s+(.+)$/i);
@@ -606,6 +622,28 @@ function showMultipageProjectInChat(project){
 }
 async function runJarvisCoreCommand(command){
  if(command.kind==='voice-cancel')return 'Ricevuto, signore. Operazione annullata: nessuna modifica al Cloud.';
+ if(command.kind==='open-tasks'){
+  const result=await api('/api/tasks');
+  if(!Array.isArray(result.tasks))throw Error('Elenco attività non disponibile.');
+  const open=result.tasks.filter(task=>task.status!=='done');
+  if(!open.length)return 'La tua lista di attività aperte è vuota.';
+  return 'Attività aperte: '+open.length+'.\n'+open.slice(0,10).map(task=>'• '+task.title).join('\n');
+ }
+ if(command.kind==='memory-save'){
+  const content=command.content;
+  if(content.length>5000)return 'Il ricordo supera i 5000 caratteri. Quale parte vuoi conservare?';
+  if(!state.availability.memories)throw Error('Archivio dei ricordi non disponibile.');
+  if(state.memories.some(m=>m.category==='Altro'&&m.content===content))return 'Ho già questo ricordo.';
+  if(dialogueActive&&!command.voiceConfirmed){
+   pendingVoiceAction={command:{kind:'memory-save',content},expiresAt:Date.now()+90000};
+   return 'Vuoi che ricordi «'+content+'»?';
+  }
+  if(!command.voiceConfirmed&&!window.confirm('Salvare questo ricordo? '+content))return 'Salvataggio annullato.';
+  const result=await post('/api/memory',{content,category:'Altro'});
+  if(result.status!=='created'||!result.memory?.id||result.memory.content!==content)throw Error('Salvataggio del ricordo non confermato.');
+  await loadAll();
+  return 'Terrò a mente: '+content;
+ }
  if(command.kind==='health-status'){
   const health=await api('/api/autonomy/status');
   if(!health||!['healthy','attention','blocked','not_run'].includes(health.status)||
