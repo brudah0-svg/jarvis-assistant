@@ -485,10 +485,24 @@ function parseJarvisCoreCommand(message){
  if(pendingVoiceAction){
   const waiting=pendingVoiceAction;pendingVoiceAction=null;
   if(Date.now()<=waiting.expiresAt){
+   if(waiting.projects){
+    const reply=input.toLocaleLowerCase('it').replace(/[.!?]+$/,'').trim();
+    if(/^(?:no|annulla|lascia stare)$/.test(reply))return {kind:'voice-cancel'};
+    const index=/^(?:il |la )?(primo|prima|secondo|seconda|terzo|terza|[1-9]\d*)$/.exec(reply);
+    const ordinals={primo:1,prima:1,secondo:2,seconda:2,terzo:3,terza:3};
+    const matches=waiting.projects.filter(p=>p.name.toLocaleLowerCase('it')===reply);
+    const choice=matches.length===1?matches[0]:!matches.length&&index?waiting.projects[(ordinals[index[1]]||Number(index[1]))-1]:null;
+    if(choice)return {...waiting.command,chosenProjectId:choice.id};
+    if(matches.length||index){
+     pendingVoiceAction=waiting;
+     return {kind:'project-choice-repeat',prompt:waiting.prompt};
+    }
+   }else{
    if(/^(?:s[ìi](?:[ ,]+confermo)?|confermo|procedi|va bene)[.!?]*$/i.test(input))
     return {...waiting.command,voiceConfirmed:true};
    if(/^(?:no(?:[ ,]+annulla)?|annulla|lascia stare|non farlo)[.!?]*$/i.test(input))
     return {kind:'voice-cancel'};
+   }
   }
  }
  // Android recognition sometimes inserts «è» between the wake name and the command.
@@ -621,6 +635,7 @@ function showMultipageProjectInChat(project){
  wrapper.append(toolbar,iframe);$('conversation').append(wrapper);$('conversation').scrollTop=$('conversation').scrollHeight;
 }
 async function runJarvisCoreCommand(command){
+ if(command.kind==='project-choice-repeat')return command.prompt;
  if(command.kind==='voice-cancel')return 'Ricevuto, signore. Operazione annullata: nessuna modifica al Cloud.';
  if(command.kind==='open-tasks'){
   const result=await api('/api/tasks');
@@ -843,13 +858,20 @@ async function runJarvisCoreCommand(command){
  if(state.tasks.some(t=>t.title.trim().toLocaleLowerCase('it')===command.title.toLocaleLowerCase('it')))return 'Esiste già un’attività con questo titolo: nessun duplicato creato.';
  const active=state.projects.filter(p=>p.status==='active');
  const selected=$('activeProject').value;
- const projectId=selected||(active.length===1?active[0].id:'');
- if(!projectId)return 'Seleziona prima il progetto dal menu Attività e ripeti il comando. Nessuna attività creata.';
+ if(command.chosenProjectId && selected && selected!==command.chosenProjectId)return 'Il progetto selezionato è cambiato. Operazione annullata.';
+ const projectId=command.chosenProjectId||selected||(active.length===1?active[0].id:'');
+ if(!projectId){
+  if(!active.length)return 'Per questa attività serve un progetto attivo. Al momento non ne hai.';
+  const projects=active.map(({id,name})=>({id,name}));
+  const prompt='A quale progetto aggiungo «'+command.title+'»? '+projects.map((p,i)=>(i+1)+'. '+p.name).join(', ')+'. Puoi dire il nome o il numero.';
+  pendingVoiceAction={command:{kind:'task',title:command.title},projects,prompt,expiresAt:Date.now()+90000};
+  return prompt;
+ }
  const project=active.find(p=>p.id===projectId);
  if(!project)return 'Progetto selezionato non valido. Nessuna modifica eseguita.';
  if(command.voiceConfirmed&&command.voiceProjectId!==projectId)return 'Il progetto selezionato è cambiato: non ho creato nessuna attività.';
  if(dialogueActive&&!command.voiceConfirmed){
-  pendingVoiceAction={command:{kind:'task',title:command.title,voiceProjectId:projectId},expiresAt:Date.now()+90000};
+  pendingVoiceAction={command:{kind:'task',title:command.title,chosenProjectId:command.chosenProjectId,voiceProjectId:projectId},expiresAt:Date.now()+90000};
   return 'Sto per aggiungere l’attività «'+command.title+'» al progetto «'+project.name+'». Confermi? Rispondi «Sì, confermo» oppure «No, annulla». Nessuna modifica ancora eseguita.';
  }
  if(!command.voiceConfirmed&&!window.confirm('Creare l’attività “'+command.title+'” nel progetto “'+project.name+'”?'))return 'Creazione annullata. Nessuna modifica eseguita.';
